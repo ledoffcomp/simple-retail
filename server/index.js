@@ -3,25 +3,24 @@ import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { db, initDatabase } from './db.js';
+import { db as defaultDb, initDatabase, resetDemoDatabase } from './db.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize DB schema & reset demo data
-initDatabase();
+const ALLOWED_PAYMENT_METHODS = new Set(['CASH', 'CARD', 'TRANSFER', 'DEBT']);
 
-const app = express();
-const PORT = process.env.PORT || 3001;
+export function createApp(db = defaultDb) {
+  const app = express();
 
-app.use(cors());
-app.use(express.json());
+  app.use(cors());
+  app.use(express.json());
 
-// Serve static frontend build if exists
-const distPath = path.join(__dirname, '../dist');
-if (fs.existsSync(distPath)) {
-  app.use(express.static(distPath));
-}
+  // Serve static frontend build if exists
+  const distPath = path.join(__dirname, '../dist');
+  if (fs.existsSync(distPath)) {
+    app.use(express.static(distPath));
+  }
 
 // ==========================================
 // 1. PRODUCTS & CATEGORIES API
@@ -92,6 +91,12 @@ app.post('/api/products', (req, res) => {
     const { barcode, sku, name, category_id, unit, cost_price, retail_price, stock, min_stock } = req.body;
     if (!name || retail_price === undefined) {
       return res.status(400).json({ error: 'Наименование и розничная цена обязательны' });
+    }
+    const retailNum = Number(retail_price);
+    const costNum = Number(cost_price ?? 0);
+    const stockNum = Number(stock ?? 0);
+    if (!Number.isFinite(retailNum) || retailNum < 0 || !Number.isFinite(costNum) || costNum < 0 || !Number.isFinite(stockNum) || stockNum < 0) {
+      return res.status(400).json({ error: 'Цена, себестоимость и остаток должны быть неотрицательными числами' });
     }
 
     const stmt = db.prepare(`
@@ -283,6 +288,10 @@ app.post('/api/shifts/close', (req, res) => {
 app.post('/api/shifts/operation', (req, res) => {
   try {
     const { type, amount, category, comment } = req.body;
+    const amountNum = Number(amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      return res.status(400).json({ error: 'Сумма операции должна быть больше нуля' });
+    }
     const shift = db.prepare("SELECT id FROM cash_shifts WHERE status = 'OPEN' ORDER BY id DESC LIMIT 1").get();
     if (!shift) {
       return res.status(400).json({ error: 'Смена закрыта. Откройте смену для проведения кассовых операций.' });
@@ -305,50 +314,117 @@ app.post('/api/shifts/operation', (req, res) => {
 
 app.post('/api/sales', (req, res) => {
   try {
-    const { 
-      items, 
-      payment_method, 
-      cash_received, 
-      discount_amount = 0, 
-      customer_name, 
+    const {
+      items,
+      payment_method,
+      cash_received,
+      discount_amount = 0,
+      customer_name,
       customer_phone,
-      comment 
+      comment
     } = req.body;
 
-    if (!items || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Список позиций пуст' });
     }
 
-    // Get active shift
-    let shift = db.prepare("SELECT id, cashier_name FROM cash_shifts WHERE status = 'OPEN' ORDER BY id DESC LIMIT 1").get();
-    if (!shift) {
-      const newShift = db.prepare("INSERT INTO cash_shifts (cashier_name, starting_cash, status) VALUES ('Менеджер', 0, 'OPEN')").run();
-      shift = { id: Number(newShift.lastInsertRowid), cashier_name: 'Менеджер' };
+    if (!ALLOWED_PAYMENT_METHODS.has(payment_method)) {
+      return res.status(400).json({ error: 'Недопустимый способ оплаты' });
     }
 
-    // Unique invoice number: НАКЛ-XXXXX
-    const countSales = db.prepare("SELECT COUNT(*) as cnt FROM sales").get();
-    const receipt_number = `НАКЛ-${String(countSales.cnt + 1).padStart(5, '0')}`;
+    const discountNum = Number(discount_amount ?? 0);
+    if (!Number.isFinite(discountNum) || discountNum < 0) {
+      return res.status(400).json({ error: 'Скидка не может быть отрицательной' });
+    }
 
-    let total_amount = 0;
-    let total_cost = 0;
+    const cashReceivedNum = cash_received !== undefined ? Number(cash_received) : 0;
+    if (!Number.isFinite(cashReceivedNum) || cashReceivedNum < 0) {
+      return res.status(400).json({ error: 'Полученная сумма не может быть отрицательной' });
+    }
 
+    // Валидация позиций и агрегация количества по product_id (на случай дублей в чеке)
+    const normalizedItems = [];
+    const requestedQtyByProduct = new Map();
     for (const item of items) {
-      total_amount += Number(item.quantity) * Number(item.unit_price);
-      total_cost += Number(item.quantity) * Number(item.cost_price || 0);
+      const productId = Number(item?.product_id);
+      const qty = Number(item?.quantity);
+      if (!Number.isInteger(productId) || productId <= 0) {
+        return res.status(400).json({ error: 'Некорректный идентификатор товара' });
+      }
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return res.status(400).json({ error: 'Количество товара должно быть больше нуля' });
+      }
+      normalizedItems.push({ product_id: productId, quantity: qty });
+      requestedQtyByProduct.set(productId, (requestedQtyByProduct.get(productId) || 0) + qty);
     }
-
-    const final_amount = Math.max(0, total_amount - Number(discount_amount || 0));
-    const profit = final_amount - total_cost;
-    
-    // Debt calculation
-    const is_debt = payment_method === 'DEBT' ? 1 : 0;
-    const debt_amount = is_debt ? final_amount : 0;
-    const debt_paid = 0;
-    const change_returned = payment_method === 'CASH' ? Math.max(0, Number(cash_received || 0) - final_amount) : 0;
 
     db.exec('BEGIN TRANSACTION');
     try {
+      // Get active shift
+      let shift = db.prepare("SELECT id, cashier_name FROM cash_shifts WHERE status = 'OPEN' ORDER BY id DESC LIMIT 1").get();
+      if (!shift) {
+        const newShift = db.prepare("INSERT INTO cash_shifts (cashier_name, starting_cash, status) VALUES ('Менеджер', 0, 'OPEN')").run();
+        shift = { id: Number(newShift.lastInsertRowid), cashier_name: 'Менеджер' };
+      }
+
+      // Проверяем наличие товаров, остатки и берём цены строго из БД
+      const productStmt = db.prepare(
+        'SELECT id, name, barcode, unit, cost_price, retail_price, stock FROM products WHERE id = ? AND is_active = 1'
+      );
+      const productsById = new Map();
+      for (const [productId, totalQty] of requestedQtyByProduct.entries()) {
+        const product = productStmt.get(productId);
+        if (!product) {
+          db.exec('ROLLBACK');
+          return res.status(400).json({ error: `Товар с ID ${productId} не найден или удалён` });
+        }
+        if (Number(product.stock) < totalQty) {
+          db.exec('ROLLBACK');
+          return res.status(400).json({
+            error: `Недостаточно товара «${product.name}» на складе (доступно ${product.stock}, запрошено ${totalQty})`
+          });
+        }
+        productsById.set(productId, product);
+      }
+
+      let total_amount = 0;
+      let total_cost = 0;
+      const preparedItems = normalizedItems.map((item) => {
+        const product = productsById.get(item.product_id);
+        const unitPrice = Number(product.retail_price);
+        const costPrice = Number(product.cost_price || 0);
+        const itemTotal = item.quantity * unitPrice;
+        total_amount += itemTotal;
+        total_cost += item.quantity * costPrice;
+        return {
+          product_id: product.id,
+          product_name: product.name,
+          barcode: product.barcode || '',
+          quantity: item.quantity,
+          unit: product.unit || 'м.п.',
+          unit_price: unitPrice,
+          cost_price: costPrice,
+          total_price: itemTotal
+        };
+      });
+
+      if (discountNum > total_amount) {
+        db.exec('ROLLBACK');
+        return res.status(400).json({ error: 'Скидка не может превышать сумму продажи' });
+      }
+
+      const final_amount = Math.max(0, total_amount - discountNum);
+      const profit = final_amount - total_cost;
+
+      // Unique invoice number: НАКЛ-XXXXX
+      const countSales = db.prepare("SELECT COUNT(*) as cnt FROM sales").get();
+      const receipt_number = `НАКЛ-${String(countSales.cnt + 1).padStart(5, '0')}`;
+
+      const is_debt = payment_method === 'DEBT' ? 1 : 0;
+      const debt_amount = is_debt ? final_amount : 0;
+      const debt_paid = 0;
+      const change_returned = payment_method === 'CASH' ? Math.max(0, cashReceivedNum - final_amount) : 0;
+
       const saleStmt = db.prepare(`
         INSERT INTO sales (
           receipt_number, shift_id, cashier_name, customer_name, customer_phone,
@@ -364,10 +440,10 @@ app.post('/api/sales', (req, res) => {
         customer_name || 'Розничный покупатель',
         customer_phone || '',
         total_amount,
-        Number(discount_amount || 0),
+        discountNum,
         final_amount,
         payment_method,
-        payment_method === 'CASH' ? Number(cash_received || 0) : (is_debt ? 0 : final_amount),
+        payment_method === 'CASH' ? cashReceivedNum : (is_debt ? 0 : final_amount),
         change_returned,
         is_debt,
         debt_amount,
@@ -385,24 +461,26 @@ app.post('/api/sales', (req, res) => {
       `);
 
       const stockStmt = db.prepare(`
-        UPDATE products SET stock = stock - ? WHERE id = ?
+        UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?
       `);
 
-      for (const item of items) {
-        const itemTotal = Number(item.quantity) * Number(item.unit_price);
+      for (const item of preparedItems) {
         itemStmt.run(
           sale_id,
           item.product_id,
           item.product_name,
-          item.barcode || '',
-          Number(item.quantity),
-          item.unit || 'м.п.',
-          Number(item.unit_price),
-          Number(item.cost_price || 0),
+          item.barcode,
+          item.quantity,
+          item.unit,
+          item.unit_price,
+          item.cost_price,
           0,
-          itemTotal
+          item.total_price
         );
-        stockStmt.run(Number(item.quantity), item.product_id);
+        const upd = stockStmt.run(item.quantity, item.product_id, item.quantity);
+        if (upd.changes !== 1) {
+          throw new Error(`Недостаточно остатка товара «${item.product_name}»`);
+        }
       }
 
       db.exec('COMMIT');
@@ -417,7 +495,7 @@ app.post('/api/sales', (req, res) => {
         debt_amount
       });
     } catch (err) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
   } catch (error) {
@@ -618,11 +696,15 @@ app.get('/api/supplies', (req, res) => {
 app.post('/api/inventory/adjustment', (req, res) => {
   try {
     const { product_id, new_stock, reason } = req.body;
+    const stockNum = Number(new_stock);
+    if (!Number.isFinite(stockNum) || stockNum < 0) {
+      return res.status(400).json({ error: 'Новый остаток должен быть неотрицательным числом' });
+    }
     const product = db.prepare('SELECT stock, name FROM products WHERE id = ?').get(Number(product_id));
     if (!product) return res.status(404).json({ error: 'Товар не найден' });
 
-    db.prepare('UPDATE products SET stock = ? WHERE id = ?').run(Number(new_stock), Number(product_id));
-    res.json({ success: true, old_stock: product.stock, new_stock: Number(new_stock) });
+    db.prepare('UPDATE products SET stock = ? WHERE id = ?').run(stockNum, Number(product_id));
+    res.json({ success: true, old_stock: product.stock, new_stock: stockNum });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -821,10 +903,15 @@ app.post('/api/settings', (req, res) => {
   }
 });
 
-// Clean demo reset endpoint if requested
+// Clean demo reset endpoint (only when explicitly enabled via ALLOW_DEMO_RESET=true)
 app.post('/api/admin/clean-reset', (req, res) => {
+  if (process.env.ALLOW_DEMO_RESET !== 'true') {
+    return res.status(403).json({
+      error: 'Сброс базы отключён. Задайте ALLOW_DEMO_RESET=true для демо-режима.'
+    });
+  }
   try {
-    initDatabase();
+    resetDemoDatabase(db);
     res.json({ success: true, message: 'База данных очищена и подготовлена под VIP-Plast' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -841,6 +928,18 @@ app.get('*', (req, res) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 VIP-Plast Retail Server running at http://localhost:${PORT}`);
-});
+  return app;
+}
+
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isDirectRun) {
+  initDatabase(defaultDb);
+  if (process.env.DEMO_RESET_ON_START === 'true') {
+    resetDemoDatabase(defaultDb);
+  }
+  const app = createApp(defaultDb);
+  const PORT = process.env.PORT || 3001;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 VIP-Plast Retail Server running at http://localhost:${PORT}`);
+  });
+}

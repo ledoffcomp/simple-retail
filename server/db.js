@@ -6,18 +6,26 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const dataDir = path.join(__dirname, '../data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+const defaultDataDir = path.join(__dirname, '../data');
+const defaultDbPath = path.join(defaultDataDir, 'retail.db');
+
+export function createDatabase(customDbPath) {
+  const targetPath = customDbPath || process.env.DB_PATH || defaultDbPath;
+  if (targetPath !== ':memory:') {
+    const dir = path.dirname(targetPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+  const instance = new DatabaseSync(targetPath);
+  instance.exec('PRAGMA foreign_keys = ON;');
+  return instance;
 }
 
-const dbPath = path.join(dataDir, 'retail.db');
-export const db = new DatabaseSync(dbPath);
+export const db = createDatabase();
 
-db.exec('PRAGMA foreign_keys = ON;');
-
-export function initDatabase() {
-  db.exec(`
+export function initDatabase(dbInstance = db) {
+  dbInstance.exec(`
     CREATE TABLE IF NOT EXISTS categories (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL UNIQUE,
@@ -141,45 +149,39 @@ export function initDatabase() {
     );
   `);
 
-  // Ensure customer columns exist in sales if migrating
-  try {
-    db.exec(`
-      ALTER TABLE sales ADD COLUMN customer_name TEXT;
-      ALTER TABLE sales ADD COLUMN customer_phone TEXT;
-      ALTER TABLE sales ADD COLUMN is_debt INTEGER DEFAULT 0;
-      ALTER TABLE sales ADD COLUMN debt_amount REAL DEFAULT 0;
-      ALTER TABLE sales ADD COLUMN debt_paid REAL DEFAULT 0;
-      ALTER TABLE sales ADD COLUMN comment TEXT;
-    `);
-  } catch (e) {
-    // Columns already exist
-  }
-
-  // Clear all demo grocery products (coffee, cookies, milk, etc.)
-  db.exec(`
-    DELETE FROM sale_items;
-    DELETE FROM sales;
-    DELETE FROM supply_items;
-    DELETE FROM supplies;
-    DELETE FROM cash_operations;
-    DELETE FROM products;
-    DELETE FROM categories;
-  `);
-
-  // VIP-Plast Categories
-  const categories = [
-    { name: 'Подоконники ПВХ', color: '#6531f7' },
-    { name: 'Отливы оконные (металл)', color: '#3b82f6' },
-    { name: 'Сэндвич-панели', color: '#10b981' },
-    { name: 'Комплектующие и заглушки', color: '#f59e0b' }
+  // Безопасная миграция недостающих колонок в sales
+  const salesAlterColumns = [
+    'ALTER TABLE sales ADD COLUMN customer_name TEXT;',
+    'ALTER TABLE sales ADD COLUMN customer_phone TEXT;',
+    'ALTER TABLE sales ADD COLUMN is_debt INTEGER DEFAULT 0;',
+    'ALTER TABLE sales ADD COLUMN debt_amount REAL DEFAULT 0;',
+    'ALTER TABLE sales ADD COLUMN debt_paid REAL DEFAULT 0;',
+    'ALTER TABLE sales ADD COLUMN comment TEXT;',
   ];
-
-  const insertCat = db.prepare('INSERT OR IGNORE INTO categories (name, color) VALUES (?, ?)');
-  for (const cat of categories) {
-    insertCat.run(cat.name, cat.color);
+  for (const sql of salesAlterColumns) {
+    try {
+      dbInstance.exec(sql);
+    } catch {
+      // Колонка уже существует
+    }
   }
 
-  // Set default VIP-Plast settings
+  // Наполняем базовые категории только при первом запуске (пустая таблица)
+  const catCount = dbInstance.prepare('SELECT COUNT(*) AS cnt FROM categories').get();
+  if (catCount.cnt === 0) {
+    const categories = [
+      { name: 'Подоконники ПВХ', color: '#6531f7' },
+      { name: 'Отливы оконные (металл)', color: '#3b82f6' },
+      { name: 'Сэндвич-панели', color: '#10b981' },
+      { name: 'Комплектующие и заглушки', color: '#f59e0b' },
+    ];
+    const insertCat = dbInstance.prepare('INSERT OR IGNORE INTO categories (name, color) VALUES (?, ?)');
+    for (const cat of categories) {
+      insertCat.run(cat.name, cat.color);
+    }
+  }
+
+  // Базовые настройки — только если ещё не заданы
   const defaultSettings = [
     ['store_name', 'VIP-Plast'],
     ['store_subtitle', 'Подоконники, отливы и сэндвич панели'],
@@ -189,16 +191,42 @@ export function initDatabase() {
     ['receipt_header', 'VIP-Plast — Производство и продажа подоконников, отливов и сэндвич-панелей'],
     ['receipt_footer', 'Претензии по количеству и качеству принимаются в момент отгрузки со склада. Товар получен в полном объеме.'],
     ['currency', '₽'],
-    ['default_cashier', 'Менеджер отдела продаж']
+    ['default_cashier', 'Менеджер отдела продаж'],
   ];
-  const insertSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+  const insertSetting = dbInstance.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of defaultSettings) {
     insertSetting.run(k, v);
   }
 
-  // Check shift
-  const openShift = db.prepare("SELECT id FROM cash_shifts WHERE status = 'OPEN'").get();
+  // Открываем смену, если нет активной
+  const openShift = dbInstance.prepare("SELECT id FROM cash_shifts WHERE status = 'OPEN'").get();
   if (!openShift) {
-    db.prepare("INSERT INTO cash_shifts (cashier_name, starting_cash, status) VALUES ('Менеджер', 0, 'OPEN')").run();
+    dbInstance.prepare("INSERT INTO cash_shifts (cashier_name, starting_cash, status) VALUES ('Менеджер', 0, 'OPEN')").run();
   }
+}
+
+/**
+ * Явный сброс базы данных для демо-стенда.
+ * Никогда не вызывается автоматически при обычном старте сервера.
+ */
+export function resetDemoDatabase(dbInstance = db) {
+  dbInstance.exec('BEGIN TRANSACTION');
+  try {
+    dbInstance.exec(`
+      DELETE FROM debt_payments;
+      DELETE FROM sale_items;
+      DELETE FROM sales;
+      DELETE FROM supply_items;
+      DELETE FROM supplies;
+      DELETE FROM cash_operations;
+      DELETE FROM cash_shifts;
+      DELETE FROM products;
+      DELETE FROM categories;
+    `);
+    dbInstance.exec('COMMIT');
+  } catch (err) {
+    dbInstance.exec('ROLLBACK');
+    throw err;
+  }
+  initDatabase(dbInstance);
 }
